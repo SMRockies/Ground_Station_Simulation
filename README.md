@@ -131,5 +131,3 @@ A gap is only visible when a later frame arrives, so the receiver also watches a
 - `packageManager` in `package.json` pins the pnpm version, so Corepack activates the same pnpm for anyone on the project. If `pnpm` is not on your PATH yet, run `corepack enable` once.
 - `pnpm-workspace.yaml` holds `allowBuilds: esbuild: true`. pnpm 12 refuses to finish an install while a dependency's build script is undecided, so add an entry there for any new native dependency.
 - Commit `pnpm-lock.yaml`; do not commit `node_modules`.
-
-
