@@ -1,0 +1,7 @@
+# Store text files with LF in the repository and check them out with the
+# platform's line endings, so commits stop warning about CRLF conversion.
+* text=auto
+
+pnpm-lock.yaml text eol=lf
+*.png binary
+*.jpg binary
