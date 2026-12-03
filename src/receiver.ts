@@ -36,8 +36,15 @@ export interface ReceiverOptions {
   frameTimeoutMs?: number;
   /** Clock for timeout deadlines, in epoch milliseconds. Default `Date.now`. */
   now?: () => number;
-  /** Called for every accepted frame. Default: one console.log line per frame. */
-  log?: (frame: ReceivedFrame, receiver: GroundStationReceiver) => void;
+  /**
+   * Called for every accepted frame with what its sequence number meant, so a UI can
+   * tag gaps and duplicates. Default: one console.log line per frame.
+   */
+  log?: (
+    frame: ReceivedFrame,
+    receiver: GroundStationReceiver,
+    sequence: SequenceResult,
+  ) => void;
 }
 
 /** What a frame's sequence number meant for the link. */
@@ -133,7 +140,7 @@ export class GroundStationReceiver {
     }
 
     if (this.logger) {
-      this.logger(received, this);
+      this.logger(received, this, sequence);
     } else {
       console.log(formatFrame(received, sequence, this.signal, this.link));
     }

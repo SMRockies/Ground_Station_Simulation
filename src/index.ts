@@ -1,5 +1,6 @@
 import { serialSource, SimulatedFrameSource, UdpFrameSource, type FrameSource } from "./frame-source.js";
 import { GroundStationReceiver } from "./receiver.js";
+import { TerminalDashboard } from "./ui.js";
 
 const SIMULATED_TIMEOUT_MS = 400;
 const LIVE_TIMEOUT_MS = 2000;
@@ -114,12 +115,35 @@ const simulated = options.source === "sim";
 // A scripted pass sends every 150 ms; a real downlink may be far slower.
 const timeoutMs = options.timeoutMs ?? (simulated ? SIMULATED_TIMEOUT_MS : LIVE_TIMEOUT_MS);
 const source = createSource(options);
-const receiver = new GroundStationReceiver({ windowSize: 10, frameTimeoutMs: timeoutMs });
+// Resolved up front so the panel can show the port actually bound, not just the ask.
+const udpPort = source instanceof UdpFrameSource ? await source.ready : null;
+const sourceName = udpPort === null ? source.name : `udp port ${udpPort}`;
 
-if (source instanceof UdpFrameSource) {
-  console.log(`Listening for ${source.name} frames on UDP port ${await source.ready}`);
+// The panel reads the receiver's state, and the receiver feeds the panel, so the
+// logger closes over a variable that is assigned just below.
+let dashboard: TerminalDashboard | null = null;
+const interactive = process.stdout.isTTY === true;
+const receiver = new GroundStationReceiver({
+  windowSize: 10,
+  frameTimeoutMs: timeoutMs,
+  log: interactive ? (received, _receiver, sequence) => dashboard?.frame(received, sequence) : undefined,
+});
+
+if (interactive) {
+  dashboard = new TerminalDashboard({
+    sourceName,
+    receiver,
+    timeoutMs,
+    initialStatus: `waiting for frames, timeout ${timeoutMs}ms`,
+  });
+  dashboard.start();
 } else {
-  console.log(`Receiving from ${source.name} (frame timeout ${timeoutMs}ms)`);
+  // Cursor control would corrupt a file or a pipe, so those get one line per frame.
+  console.log(
+    udpPort === null
+      ? `Receiving from ${source.name} (frame timeout ${timeoutMs}ms)`
+      : `Listening for ${source.name} frames on UDP port ${udpPort}`,
+  );
 }
 
 // The first interrupt closes the source, which ends the frame loop so the pass
@@ -132,7 +156,11 @@ function shutdown(): void {
     process.exit(130); // 128 + SIGINT, the code a shell reports for Ctrl+C
   }
   interrupted = true;
-  console.log(`\nInterrupted; closing ${source.name}...`);
+  if (dashboard) {
+    dashboard.setStatus("interrupted; closing the source");
+  } else {
+    console.log(`\nInterrupted; closing ${source.name}...`);
+  }
   source.close();
 }
 
@@ -146,7 +174,12 @@ try {
 
   // Whatever stopped the source, the next slots still expire with nothing to
   // expose the gap (a pass ending, a dropped tail frame), so wait them out.
-  console.log(`\nWaiting for the next slots (${timeoutMs}ms each) to time out...`);
+  const tail = `Waiting for the next slots (${timeoutMs}ms each) to time out...`;
+  if (dashboard) {
+    dashboard.setStatus(`waiting out the last slots, ${timeoutMs}ms each`);
+  } else {
+    console.log(`\n${tail}`);
+  }
   await wait(timeoutMs * (simulated ? SIMULATED_TAIL_SLOTS : LIVE_TAIL_SLOTS));
 } catch (error) {
   console.error(`\nReceive loop failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -154,6 +187,8 @@ try {
 } finally {
   receiver.stop();
   source.close();
+  // Erase the panel so the closing summary prints at a clean spot.
+  dashboard?.stop();
 }
 
 printSummary(receiver);

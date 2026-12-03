@@ -29,6 +29,7 @@ pnpm typecheck   # type check without emitting
 src/
   index.ts         entry point; picks a frame source and drives the receiver
   send.ts          local UDP sender for testing a running listener
+  ui.ts            live terminal dashboard for an interactive run
   frame-source.ts  frame sources (simulated, serial, UDP) and the wire decoder
   receiver.ts      receiver loop: per-frame logging, rolling signal quality, frame-loss accounting
   telemetry.ts     payload frame, ground-side signal reading and message types
@@ -97,6 +98,21 @@ Ctrl+C (or SIGTERM) closes the source, which ends the frame loop. The station th
 still waits out the tail slots, so the frames missing at the end of the pass are
 counted, and prints the same link and signal summary before exiting. A second Ctrl+C
 exits immediately, without that tail wait or the summary.
+
+## Live dashboard
+
+On a terminal, `pnpm start` paints a panel instead of scrolling a line per frame: a
+loss meter and counters, an RSSI meter with the window's last/min/max and a quality
+rating, then the most recent frames with gaps, duplicates and timed-out slots marked.
+It redraws in place on a 100 ms timer, so a slot that expires appears as `slot timed
+out` even though no frame arrived to trigger the redraw.
+
+Ctrl+C (or SIGTERM) keeps the panel while the tail slots expire, then clears it and
+prints the usual summary. Width is clamped to 72 columns.
+
+When stdout is not a terminal — piped, redirected, or on CI — it falls back to the
+one-line-per-frame log and the plain start message, since cursor movement would
+corrupt that output. `NO_COLOR=1` keeps the panel but drops the colours.
 
 ## How it works
 
