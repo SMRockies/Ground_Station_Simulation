@@ -1,6 +1,6 @@
 import { createSocket } from "node:dgram";
 import { scriptedMessage } from "./frame-source.js";
-import type { DownlinkMessage } from "./telemetry.js";
+import { SATELLITE_ID_PATTERN, type DownlinkMessage } from "./telemetry.js";
 
 const HOST = "127.0.0.1";
 const DEFAULT_PORT = 5001;
@@ -8,7 +8,8 @@ const DEFAULT_COUNT = 6;
 const DEFAULT_CADENCE_MS = 150;
 
 const USAGE =
-  "usage: pnpm send [--port 5001] [--count 6] [--gap 4] [--cadence 150] [--format csv|json] [--no-signal]";
+  "usage: pnpm send [--port 5001] [--sat A] [--count 6] [--gap 4] [--cadence 150] " +
+  "[--format csv|json] [--no-signal]";
 
 interface SenderOptions {
   port: number;
@@ -20,6 +21,8 @@ interface SenderOptions {
   format: "csv" | "json";
   /** Off with `--no-signal`, for a link that reports no RSSI/SNR. */
   signal: boolean;
+  /** Sent in every frame with `--sat`, so one station can tell two payloads apart. */
+  satelliteId?: string;
 }
 
 function parseArgs(argv: string[]): SenderOptions {
@@ -84,6 +87,14 @@ function parseArgs(argv: string[]): SenderOptions {
         options.format = format;
         break;
       }
+      case "--sat": {
+        const satelliteId = value().trim();
+        if (!SATELLITE_ID_PATTERN.test(satelliteId)) {
+          throw new Error(`bad --sat "${satelliteId}" (1-16 letters, digits, _ or -)\n${USAGE}`);
+        }
+        options.satelliteId = satelliteId;
+        break;
+      }
       case "--no-signal":
         options.signal = false;
         break;
@@ -101,10 +112,11 @@ function parseArgs(argv: string[]): SenderOptions {
 
 /** Encode exactly what `parseMessage` accepts: CSV values or a JSON object. */
 function encode(message: DownlinkMessage, format: "csv" | "json"): string {
-  const { frame, signal } = message;
+  const { satelliteId, frame, signal } = message;
 
   if (format === "json") {
-    const json: Record<string, number> = { ...frame };
+    const json: Record<string, number | string> =
+      satelliteId === undefined ? { ...frame } : { satellite: satelliteId, ...frame };
     if (signal !== null) {
       json["rssiDbm"] = signal.rssiDbm;
       json["snrDb"] = signal.snrDb;
@@ -112,8 +124,10 @@ function encode(message: DownlinkMessage, format: "csv" | "json"): string {
     return JSON.stringify(json);
   }
 
-  const values: number[] = [frame.sequence, frame.uptimeMs, frame.batteryV, frame.temperatureC];
+  const values: (number | string)[] = [frame.sequence, frame.uptimeMs, frame.batteryV, frame.temperatureC];
   if (signal !== null) values.push(signal.rssiDbm, signal.snrDb);
+  // The id leads the line, which is the shape the decoder expects.
+  if (satelliteId !== undefined) values.unshift(satelliteId);
   return values.join(",");
 }
 
@@ -133,7 +147,7 @@ async function main(): Promise<void> {
   const socket = createSocket("udp4");
   try {
     for (const [index, sequence] of sequences.entries()) {
-      const message = scriptedMessage(sequence, options.cadenceMs);
+      const message = scriptedMessage(sequence, options.cadenceMs, options.satelliteId);
       const payload = encode(options.signal ? message : { ...message, signal: null }, options.format);
 
       await new Promise<void>((resolve, reject) =>

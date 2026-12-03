@@ -47,9 +47,47 @@ describe("wire format", () => {
     assert.equal(payloadOnly.signal, null);
   });
 
-  it("rejects a line whose field count matches neither form", () => {
-    assert.throws(() => parseMessage("1,2,3"), FrameFormatError);
+  it("decodes a leading satellite id before the payload", () => {
+    assert.deepEqual(parseMessage("A,7,700,4.05,21.5"), {
+      satelliteId: "A",
+      frame: { sequence: 7, uptimeMs: 700, batteryV: 4.05, temperatureC: 21.5 },
+      signal: null,
+    });
+  });
+
+  it("decodes a satellite id with a trailing radio reading", () => {
+    assert.deepEqual(parseMessage("B-2,7,700,4.05,21.5,-84,9"), {
+      satelliteId: "B-2",
+      frame: { sequence: 7, uptimeMs: 700, batteryV: 4.05, temperatureC: 21.5 },
+      signal: { rssiDbm: -84, snrDb: 9 },
+    });
+  });
+
+  it("decodes a JSON message's satellite id, and leaves it out when absent", () => {
+    const named = parseMessage('{"satellite":"C","sequence":1,"uptimeMs":100,"batteryV":4,"temperatureC":20}');
+    assert.equal(named.satelliteId, "C");
+
+    const plain = parseMessage('{"sequence":1,"uptimeMs":100,"batteryV":4,"temperatureC":20}');
+    assert.equal(plain.satelliteId, undefined);
+  });
+
+  it("rejects a satellite id that is numeric or not a short token", () => {
+    // Five fields with a numeric first value is a malformed payload line, not a satellite called "1".
     assert.throws(() => parseMessage("1,2,3,4,5"), FrameFormatError);
+    assert.throws(() => parseMessage("not an id,1,2,3,4"), FrameFormatError);
+    assert.throws(
+      () => parseMessage('{"satellite":"","sequence":1,"uptimeMs":1,"batteryV":4,"temperatureC":20}'),
+      FrameFormatError,
+    );
+    assert.throws(
+      () => parseMessage('{"satellite":"A:B","sequence":1,"uptimeMs":1,"batteryV":4,"temperatureC":20}'),
+      FrameFormatError,
+    );
+  });
+
+  it("rejects a line whose field count matches none of the forms", () => {
+    assert.throws(() => parseMessage("1,2,3"), FrameFormatError);
+    assert.throws(() => parseMessage("1,2,3,4,5,6,7,8"), FrameFormatError);
   });
 
   it("rejects a half-reported signal reading", () => {

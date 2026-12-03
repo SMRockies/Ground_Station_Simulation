@@ -1,5 +1,5 @@
 import { serialSource, SimulatedFrameSource, UdpFrameSource, type FrameSource } from "./frame-source.js";
-import { GroundStationReceiver } from "./receiver.js";
+import { GroundStation } from "./station.js";
 import { TerminalDashboard } from "./ui.js";
 
 const SIMULATED_TIMEOUT_MS = 400;
@@ -91,22 +91,30 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function printSummary(receiver: GroundStationReceiver): void {
-  const { signal, link } = receiver;
+function printSummary(station: GroundStation): void {
+  const satellites = station.satellites;
 
-  console.log(
-    `\nLink: ${link.received} received, ${link.lost} lost, ${link.duplicates} duplicate/out-of-order ` +
-      `— loss rate ${(link.lossRate * 100).toFixed(1)}%`,
-  );
+  if (satellites.length === 0) {
+    console.log("\nLink: no frames received from any satellite");
+    return;
+  }
 
-  if (signal) {
+  for (const { id, link, signal } of satellites) {
+    console.log(`\nSatellite ${id}`);
     console.log(
-      `Signal: last ${signal.lastRssiDbm.toFixed(1)}dBm, avg ${signal.avgRssiDbm.toFixed(1)}dBm ` +
-        `(${signal.minRssiDbm.toFixed(1)}..${signal.maxRssiDbm.toFixed(1)}), ` +
-        `avg snr ${signal.avgSnrDb.toFixed(1)}dB — quality ${signal.rating}`,
+      `  Link: ${link.received} received, ${link.lost} lost, ${link.duplicates} duplicate/out-of-order ` +
+        `— loss rate ${(link.lossRate * 100).toFixed(1)}%`,
     );
-  } else {
-    console.log("Signal: no radio readings; this link does not report RSSI/SNR");
+
+    if (signal) {
+      console.log(
+        `  Signal: last ${signal.lastRssiDbm.toFixed(1)}dBm, avg ${signal.avgRssiDbm.toFixed(1)}dBm ` +
+          `(${signal.minRssiDbm.toFixed(1)}..${signal.maxRssiDbm.toFixed(1)}), ` +
+          `avg snr ${signal.avgSnrDb.toFixed(1)}dB — quality ${signal.rating}`,
+      );
+    } else {
+      console.log("  Signal: no radio readings; this link does not report RSSI/SNR");
+    }
   }
 }
 
@@ -119,11 +127,11 @@ const source = createSource(options);
 const udpPort = source instanceof UdpFrameSource ? await source.ready : null;
 const sourceName = udpPort === null ? source.name : `udp port ${udpPort}`;
 
-// The panel reads the receiver's state, and the receiver feeds the panel, so the
+// The panel reads the station's state, and the station feeds the panel, so the
 // logger closes over a variable that is assigned just below.
 let dashboard: TerminalDashboard | null = null;
 const interactive = process.stdout.isTTY === true;
-const receiver = new GroundStationReceiver({
+const station = new GroundStation({
   windowSize: 10,
   frameTimeoutMs: timeoutMs,
   log: interactive ? (received, _receiver, sequence) => dashboard?.frame(received, sequence) : undefined,
@@ -132,7 +140,7 @@ const receiver = new GroundStationReceiver({
 if (interactive) {
   dashboard = new TerminalDashboard({
     sourceName,
-    receiver,
+    station,
     timeoutMs,
     initialStatus: `waiting for frames, timeout ${timeoutMs}ms`,
   });
@@ -169,7 +177,7 @@ process.on("SIGTERM", shutdown);
 
 try {
   for await (const message of source.frames()) {
-    receiver.receive(message);
+    station.receive(message);
   }
 
   // Whatever stopped the source, the next slots still expire with nothing to
@@ -185,10 +193,10 @@ try {
   console.error(`\nReceive loop failed: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 } finally {
-  receiver.stop();
+  station.stop();
   source.close();
   // Erase the panel so the closing summary prints at a clean spot.
   dashboard?.stop();
 }
 
-printSummary(receiver);
+printSummary(station);

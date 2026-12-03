@@ -27,12 +27,14 @@ pnpm typecheck   # type check without emitting
 
 ```
 src/
-  index.ts         entry point; picks a frame source and drives the receiver
+  index.ts         entry point; picks a frame source and drives the station
   send.ts          local UDP sender for testing a running listener
   ui.ts            live terminal dashboard for an interactive run
-  frame-source.ts  frame sources (simulated, serial, UDP) and the wire decoder
+  station.ts       one receiver per satellite, routed by id
   receiver.ts      receiver loop: per-frame logging, rolling signal quality, frame-loss accounting
+  frame-source.ts  frame sources (simulated, serial, UDP) and the wire decoder
   telemetry.ts     payload frame, ground-side signal reading and message types
+  station.test.ts      per-satellite isolation of sequences, loss, duplicates and signal
   receiver.test.ts     gap/duplicate loss arithmetic, signal window, timeout detection
   frame-source.test.ts wire format, stream reassembly, UDP and simulated sources
 ```
@@ -55,6 +57,11 @@ that can measure the link may append `rssiDbm,snrDb` (or include those keys); wh
 it cannot, the fields are simply left out and the station reports no signal quality
 rather than a fabricated one. Malformed input is dropped with a warning instead of
 ending the pass.
+
+A satellite may name itself by prefixing its id: `A,sequence,uptimeMs,batteryV,temperatureC[,...]`
+(or `{"satellite":"A",...}`). Without an id the frame belongs to the unnamed
+satellite, so a single-payload setup needs no change. The id is a short ASCII token
+(letters, digits, `_` or `-`, up to 16 characters).
 
 - **UDP** binds `0.0.0.0:<port>` and takes one frame per datagram, so the ESP32-S can
   send with `sendto()` on the ground station's address. Message the port and IP back
@@ -88,11 +95,43 @@ pnpm send --port 5001 --gap 4 --count 6        # terminal 2
 | `--cadence` | `150` | milliseconds between frames |
 | `--format` | `csv` | `csv` or `json` |
 | `--no-signal` | off | omit RSSI/SNR, as a link that cannot measure them would |
+| `--sat` | none | satellite id carried in every frame, so one station can tell several payloads apart |
 
 A skipped sequence is not sent at all, so the receiver sees the gap on the next frame
 that does arrive (`[LOST 1 frame before this one]`). Idling longer than the frame
 timeout instead makes the watchdog count the expected sequence as lost. The sender
 prints each datagram it sends, then a summary line.
+
+## Two satellites
+
+One process now tracks several payloads at once, each with its own sequence space,
+loss count, timeout deadline and signal window. Add the id to the wire format and
+everything else follows:
+
+```bash
+# terminal 1: one station, both payloads on the same port
+pnpm start --source udp --port 5001
+# terminal 2
+pnpm send --sat A --port 5001 --gap 4 --count 6
+# terminal 3
+pnpm send --sat B --port 5001 --count 4
+```
+
+The panel paints one block of meters per satellite, events are tagged with the
+satellite that sent them, and the summary prints a section per satellite. Two
+satellites sharing a port without ids would collide (both start at sequence 1), so
+the id is what makes the accounting meaningful.
+
+For the local sender, `--sat` is optional; without it the frames carry no id and
+land on the unnamed satellite, which is the right default for a single payload.
+
+## Live dashboard
+
+On a terminal, `pnpm start` paints a panel instead of scrolling a line per frame: a
+loss meter and counters, an RSSI meter with the window's last/min/max and a quality
+rating, then the most recent frames with gaps, duplicates and timed-out slots marked.
+It redraws in place on a 100 ms timer, so a slot that expires appears as `slot timed
+out` even though no frame arrived to trigger the redraw.
 
 Ctrl+C (or SIGTERM) closes the source, which ends the frame loop. The station then
 still waits out the tail slots, so the frames missing at the end of the pass are
@@ -115,6 +154,10 @@ one-line-per-frame log and the plain start message, since cursor movement would
 corrupt that output. `NO_COLOR=1` keeps the panel but drops the colours.
 
 ## How it works
+
+`GroundStation` keeps one `GroundStationReceiver` per satellite id and routes each
+frame to the one for its id, so two payloads sharing a port never collide in
+sequence space. Each receiver does the per-frame accounting independently:
 
 `GroundStationReceiver.receive()` takes one decoded frame and:
 

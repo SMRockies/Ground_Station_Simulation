@@ -1,7 +1,7 @@
 import { createSocket, type Socket } from "node:dgram";
 import { createReadStream } from "node:fs";
 import type { Readable } from "node:stream";
-import type { DownlinkMessage, SignalSample, TelemetryFrame } from "./telemetry.js";
+import { SATELLITE_ID_PATTERN, type DownlinkMessage, type SignalSample, type TelemetryFrame } from "./telemetry.js";
 
 /**
  * Where frames come from: a simulated pass, a serial link or the ESP32-S sending
@@ -32,6 +32,22 @@ const PAYLOAD_FIELDS = ["sequence", "uptimeMs", "batteryV", "temperatureC"] as c
 
 /** Optional trailing fields, added by a ground radio that can measure them. */
 const SIGNAL_FIELDS = ["rssiDbm", "snrDb"] as const;
+
+/**
+ * CSV shapes accepted: payload, payload plus readings, and either of those behind a
+ * leading satellite id. The field count decides which one a line is.
+ */
+const PAYLOAD_COUNT = PAYLOAD_FIELDS.length;
+const SIGNAL_COUNT = SIGNAL_FIELDS.length;
+const CSV_COUNTS = [PAYLOAD_COUNT, PAYLOAD_COUNT + SIGNAL_COUNT, PAYLOAD_COUNT + 1, PAYLOAD_COUNT + SIGNAL_COUNT + 1];
+
+function toSatelliteId(value: unknown): string {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!SATELLITE_ID_PATTERN.test(id)) {
+    throw new FrameFormatError(`satellite id is not a short ASCII token: ${JSON.stringify(value)}`);
+  }
+  return id;
+}
 
 type Logger = (message: string) => void;
 
@@ -85,7 +101,9 @@ function decodeSignal(fields: Record<string, unknown>): SignalSample | null {
  *
  * Accepts a JSON object (`{"sequence":1,...}`) or the bare CSV line the payload
  * sends, one value per field. The payload is `sequence,uptimeMs,batteryV,temperatureC`;
- * a ground radio may append `rssiDbm,snrDb`, and a JSON message may carry those keys.
+ * a ground radio may append `rssiDbm,snrDb`, and a satellite sharing the link may
+ * prefix its id: `A,sequence,uptimeMs,batteryV,temperatureC[,...]`. JSON carries the
+ * id as `"satellite": "A"`. Without an id the frame belongs to the unnamed satellite.
  */
 export function parseMessage(raw: string): DownlinkMessage {
   const text = raw.trim();
@@ -94,6 +112,8 @@ export function parseMessage(raw: string): DownlinkMessage {
   }
 
   let fields: Record<string, unknown>;
+  let satelliteId: string | undefined;
+
   if (text.startsWith("{")) {
     let parsed: unknown;
     try {
@@ -105,21 +125,34 @@ export function parseMessage(raw: string): DownlinkMessage {
       throw new FrameFormatError("JSON message is not an object");
     }
     fields = parsed as Record<string, unknown>;
+    if (fields["satellite"] !== undefined) satelliteId = toSatelliteId(fields["satellite"]);
   } else {
-    const values = text.split(",");
-    if (values.length !== PAYLOAD_FIELDS.length && values.length !== PAYLOAD_FIELDS.length + SIGNAL_FIELDS.length) {
+    const values = text.split(",").map((value) => value.trim());
+    if (!CSV_COUNTS.includes(values.length)) {
       throw new FrameFormatError(
-        `expected ${PAYLOAD_FIELDS.length} payload values (or ${PAYLOAD_FIELDS.length} plus ` +
-          `${SIGNAL_FIELDS.length} signal values), got ${values.length}`,
+        `expected ${PAYLOAD_COUNT} payload values, optionally behind a satellite id and ` +
+          `followed by ${SIGNAL_COUNT} signal values, got ${values.length}`,
       );
     }
+
+    if (values.length === PAYLOAD_COUNT + 1 || values.length === PAYLOAD_COUNT + SIGNAL_COUNT + 1) {
+      const idField = values.shift()!;
+      // A numeric first field is a malformed payload line, not a satellite called "1".
+      if (Number.isFinite(Number(idField))) {
+        throw new FrameFormatError(`satellite id must not be numeric: ${idField}`);
+      }
+      satelliteId = toSatelliteId(idField);
+    }
+
     fields = {};
     [...PAYLOAD_FIELDS, ...SIGNAL_FIELDS].forEach((field, index) => {
       if (index < values.length) fields[field] = values[index];
     });
   }
 
-  return { frame: decodePayload(fields), signal: decodeSignal(fields) };
+  const message: DownlinkMessage = { frame: decodePayload(fields), signal: decodeSignal(fields) };
+  if (satelliteId !== undefined) message.satelliteId = satelliteId;
+  return message;
 }
 
 /** Parse a line, reporting malformed ones instead of ending the pass. */
@@ -289,8 +322,9 @@ function round(value: number, decimals: number): number {
  * One frame of a scripted pass, rounded to the precision the logs print. The
  * simulated source replays these and `pnpm send` puts the same ones on the wire.
  */
-export function scriptedMessage(sequence: number, stepMs: number): DownlinkMessage {
+export function scriptedMessage(sequence: number, stepMs: number, satelliteId?: string): DownlinkMessage {
   return {
+    ...(satelliteId === undefined ? {} : { satelliteId }),
     frame: {
       sequence,
       uptimeMs: sequence * stepMs,
@@ -314,12 +348,21 @@ export class SimulatedFrameSource implements FrameSource {
   private readonly intervalMs: number;
   private readonly totalFrames: number;
   private readonly dropped: ReadonlySet<number>;
+  private readonly satelliteId: string;
   private closed = false;
 
-  constructor(options: { intervalMs?: number; totalFrames?: number; droppedSequences?: number[] } = {}) {
+  constructor(
+    options: {
+      intervalMs?: number;
+      totalFrames?: number;
+      droppedSequences?: number[];
+      satelliteId?: string;
+    } = {},
+  ) {
     this.intervalMs = options.intervalMs ?? 150;
     this.totalFrames = options.totalFrames ?? 14;
     this.dropped = new Set(options.droppedSequences ?? [4, 9]);
+    this.satelliteId = options.satelliteId ?? "SIM";
   }
 
   async *frames(): AsyncIterable<DownlinkMessage> {
@@ -328,7 +371,7 @@ export class SimulatedFrameSource implements FrameSource {
       if (this.dropped.has(sequence)) continue;
       await new Promise((resolve) => setTimeout(resolve, this.intervalMs));
       if (this.closed) return;
-      yield scriptedMessage(sequence, this.intervalMs);
+      yield scriptedMessage(sequence, this.intervalMs, this.satelliteId);
     }
   }
 

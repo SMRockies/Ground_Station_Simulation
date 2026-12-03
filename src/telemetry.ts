@@ -21,12 +21,26 @@ export interface SignalSample {
   snrDb: number;
 }
 
+/** Identity used for a frame whose wire format carried no satellite id. */
+export const DEFAULT_SATELLITE_ID = "default";
+
 /**
- * One decoded downlink message: the payload, plus the ground radio's reading for
- * it when the transport (a radio modem, or the simulator) can supply one. A plain
- * UDP or serial link often cannot, so the reading is optional.
+ * Short ASCII ids only: the id reaches a log line and a panel row, so whitespace,
+ * colons and newlines would let a frame garble the display.
+ */
+export const SATELLITE_ID_PATTERN = /^[A-Za-z0-9_-]{1,16}$/;
+
+/**
+ * One decoded downlink message: the payload, the satellite that sent it, plus the
+ * ground radio's reading when the transport (a radio modem, or the simulator) can
+ * supply one. A plain UDP or serial link often cannot, so the reading is optional.
  */
 export interface DownlinkMessage {
+  /**
+   * Which payload sent this frame, when the wire format carries one. The station
+   * treats a missing id as `DEFAULT_SATELLITE_ID`, i.e. one unnamed satellite.
+   */
+  satelliteId?: string;
   frame: TelemetryFrame;
   signal: SignalSample | null;
 }

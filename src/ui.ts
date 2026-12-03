@@ -1,8 +1,12 @@
-import type { GroundStationReceiver, SequenceResult } from "./receiver.js";
-import type { ReceivedFrame } from "./telemetry.js";
+import type { SequenceResult } from "./receiver.js";
+import type { GroundStation, SatelliteSnapshot } from "./station.js";
+import { DEFAULT_SATELLITE_ID, type ReceivedFrame } from "./telemetry.js";
 
-/** Event lines kept under the meters. */
+/** Event lines kept under the satellite rows. */
 const EVENT_SLOTS = 7;
+/** Satellite blocks drawn before the rest are counted on one line. */
+const MAX_SATELLITES = 4;
+const ID_WIDTH = 4;
 const REFRESH_MS = 100;
 const MAX_WIDTH = 72;
 const MIN_WIDTH = 44;
@@ -11,6 +15,7 @@ type Tone = "ok" | "lost" | "dup";
 
 interface DashboardEvent {
   time: string;
+  satelliteId: string;
   text: string;
   tone: Tone;
 }
@@ -23,7 +28,7 @@ export interface DashboardOutput {
 
 export interface DashboardOptions {
   sourceName: string;
-  receiver: GroundStationReceiver;
+  station: GroundStation;
   timeoutMs: number;
   out?: DashboardOutput;
   color?: boolean;
@@ -55,17 +60,21 @@ function stamp(at: Date): string {
   return at.toISOString().slice(11, 23);
 }
 
-/** One event row. SNR is left out: the meters above already carry it. */
+function idLabel(id: string): string {
+  return truncate(id, ID_WIDTH).padEnd(ID_WIDTH);
+}
+
+/** One event row. SNR is left out: the satellite rows above carry it. */
 function describe(received: ReceivedFrame): string {
   const { frame, signal } = received;
   // A link that cannot measure the radio says so rather than showing invented numbers.
   const radio = signal === null ? "no radio reading" : `rssi ${signal.rssiDbm.toFixed(1)}`;
-  return `batt ${frame.batteryV.toFixed(2)}V  ${frame.temperatureC.toFixed(1)}C  ${radio}`;
+  return `batt ${frame.batteryV.toFixed(2)}V ${frame.temperatureC.toFixed(1)}C ${radio}`;
 }
 
 /**
- * Live terminal panel: loss and signal meters, the running link counters, and the
- * last few frames with gaps, duplicates and timed-out slots called out. It redraws
+ * Live terminal panel: one block of meters per satellite, the recent frames tagged
+ * with the satellite they came from, and timed-out slots per satellite. It redraws
  * in place on a timer, because a slot that times out has no frame to trigger a paint.
  *
  * Only for an interactive terminal; row and cursor arithmetic assume the panel is
@@ -73,20 +82,20 @@ function describe(received: ReceivedFrame): string {
  */
 export class TerminalDashboard {
   private readonly out: DashboardOutput;
-  private readonly receiver: GroundStationReceiver;
+  private readonly station: GroundStation;
   private readonly sourceName: string;
   private readonly timeoutMs: number;
   private readonly color: boolean;
   private readonly width: number;
   private readonly events: DashboardEvent[] = [];
+  private readonly lostSeen = new Map<string, number>();
   private status: string;
   private timer: ReturnType<typeof setInterval> | null = null;
   private drawn = 0;
-  private lastLost = 0;
 
   constructor(options: DashboardOptions) {
     this.out = options.out ?? process.stdout;
-    this.receiver = options.receiver;
+    this.station = options.station;
     this.sourceName = options.sourceName;
     this.timeoutMs = options.timeoutMs;
     this.color = options.color ?? process.env["NO_COLOR"] === undefined;
@@ -116,63 +125,46 @@ export class TerminalDashboard {
     this.paint();
   }
 
-  /** Record a frame the receiver accepted; called through the receiver's logger. */
+  /** Record a frame the station accepted; called through the receiver's logger. */
   frame(received: ReceivedFrame, sequence: SequenceResult): void {
+    const satelliteId = received.satelliteId ?? DEFAULT_SATELLITE_ID;
     const notes: string[] = [];
     if (sequence.gap > 0) notes.push(`lost ${sequence.gap}`);
     if (sequence.duplicate) notes.push("dup");
-    const note = notes.length > 0 ? `  [${notes.join(", ")}]` : "";
+    const note = notes.length > 0 ? ` [${notes.join(", ")}]` : "";
 
-    this.record(sequence.duplicate ? "dup" : "ok", stamp(received.receivedAt),
-      `seq ${received.frame.sequence}  ${describe(received)}${note}`);
-    // A gap is already in the link total; only the timer reports timeouts.
-    this.lastLost = this.receiver.link.lost;
+    this.record(
+      sequence.duplicate ? "dup" : "ok",
+      satelliteId,
+      stamp(received.receivedAt),
+      `seq ${received.frame.sequence}  ${describe(received)}${note}`,
+    );
+    // A gap is already in that satellite's total; only the timer reports timeouts.
+    this.lostSeen.set(satelliteId, this.snapshotOf(satelliteId)?.link.lost ?? 0);
     this.paint();
   }
 
-  /** Paint the current state once, without starting the redraw timer. */
+  /** Draw the current state once, without starting the redraw timer. */
   render(): string[] {
-    const link = this.receiver.link;
-    const signal = this.receiver.signal;
-    const sent = link.received + link.lost;
-    const lossRate = sent === 0 ? 0 : link.lost / sent;
-
+    const satellites = this.station.satellites;
+    const shown = satellites.slice(0, MAX_SATELLITES);
     const lines = [this.top()];
-    const lossTone = lossRate >= 0.2 ? "red" : lossRate >= 0.05 ? "yellow" : "green";
-    lines.push(
-      this.row(
-        `LINK   ${bar(lossRate, 18)} ${this.tone(`${(lossRate * 100).toFixed(1)}% lost`, lossTone)}`,
-      ),
-    );
-    lines.push(
-      this.row(
-        `       ${link.received} received · ${link.lost} lost · ${link.duplicates} dup · ` +
-          `seq ${link.lastSequence ?? "-"}`,
-      ),
-    );
 
-    if (signal === null) {
-      lines.push(this.row("SIGNAL no radio readings on this link"));
-      lines.push(this.row("       the transport reports no RSSI/SNR"));
-    } else {
-      // Meter span: -110 dBm (nothing usable) to -70 dBm (strong).
-      lines.push(
-        this.row(`SIGNAL ${bar((signal.avgRssiDbm + 110) / 40, 18)} ${signal.avgRssiDbm.toFixed(1)} dBm avg`),
-      );
-      const ratingTone = signal.rating === "good" ? "green" : signal.rating === "fair" ? "yellow" : "red";
-      lines.push(
-        this.row(
-          `       snr ${signal.avgSnrDb.toFixed(1)} dB · last ${signal.lastRssiDbm.toFixed(1)} · ` +
-            `${signal.minRssiDbm.toFixed(1)}..${signal.maxRssiDbm.toFixed(1)} · ` +
-            `${this.tone(signal.rating, ratingTone)}`,
-        ),
-      );
+    if (shown.length === 0) {
+      lines.push(this.row("       waiting for the first frame"));
+    }
+    for (const satellite of shown) {
+      lines.push(...this.satelliteRows(satellite));
+    }
+    const hidden = satellites.length - shown.length;
+    if (hidden > 0) {
+      lines.push(this.row(`       +${hidden} more satellite${hidden === 1 ? "" : "s"}`));
     }
 
     lines.push(this.separator());
-    const shown = this.events.slice(-EVENT_SLOTS);
+    const events = this.events.slice(-EVENT_SLOTS);
     for (let index = 0; index < EVENT_SLOTS; index++) {
-      const event = shown[index];
+      const event = events[index];
       lines.push(event === undefined ? this.row("") : this.eventRow(event));
     }
     lines.push(this.separator());
@@ -182,20 +174,58 @@ export class TerminalDashboard {
   }
 
   private tick(): void {
-    const lost = this.receiver.link.lost;
-    if (lost > this.lastLost) {
-      this.record(
-        "lost",
-        stamp(new Date()),
-        `slot timed out after ${this.timeoutMs}ms  [${lost - this.lastLost} lost]`,
-      );
-      this.lastLost = lost;
+    for (const satellite of this.station.satellites) {
+      const previous = this.lostSeen.get(satellite.id) ?? 0;
+      if (satellite.link.lost > previous) {
+        this.record(
+          "lost",
+          satellite.id,
+          stamp(new Date()),
+          `slot timed out after ${this.timeoutMs}ms  [${satellite.link.lost - previous} lost]`,
+        );
+      }
+      this.lostSeen.set(satellite.id, satellite.link.lost);
     }
     this.paint();
   }
 
-  private record(tone: Tone, time: string, text: string): void {
-    this.events.push({ time, text, tone });
+  /** Loss meter and counters, then the signal line for that satellite. */
+  private satelliteRows(satellite: SatelliteSnapshot): string[] {
+    const sent = satellite.link.received + satellite.link.lost;
+    const lossRate = sent === 0 ? 0 : satellite.link.lost / sent;
+    const lossTone = lossRate >= 0.2 ? "red" : lossRate >= 0.05 ? "yellow" : "green";
+    const indent = " ".repeat(ID_WIDTH + 1);
+
+    const rows = [
+      this.row(
+        `${idLabel(satellite.id)} ${bar(lossRate, 12)} ${this.tone(`${(lossRate * 100).toFixed(1)}%`, lossTone)} ` +
+          `· ${satellite.link.received} rx · ${satellite.link.lost} lost · ` +
+          `${satellite.link.duplicates} dup · seq ${satellite.link.lastSequence ?? "-"}`,
+      ),
+    ];
+
+    if (satellite.signal === null) {
+      rows.push(this.row(`${indent}no radio readings`));
+    } else {
+      const signal = satellite.signal;
+      const ratingTone = signal.rating === "good" ? "green" : signal.rating === "fair" ? "yellow" : "red";
+      rows.push(
+        this.row(
+          `${indent}${signal.avgRssiDbm.toFixed(1)} dBm avg · snr ${signal.avgSnrDb.toFixed(1)} dB ` +
+            `· last ${signal.lastRssiDbm.toFixed(1)} · ${this.tone(signal.rating, ratingTone)}`,
+        ),
+      );
+    }
+
+    return rows;
+  }
+
+  private snapshotOf(id: string): SatelliteSnapshot | undefined {
+    return this.station.satellites.find((satellite) => satellite.id === id);
+  }
+
+  private record(tone: Tone, satelliteId: string, time: string, text: string): void {
+    this.events.push({ tone, satelliteId, time, text });
     if (this.events.length > EVENT_SLOTS) this.events.shift();
   }
 
@@ -204,6 +234,8 @@ export class TerminalDashboard {
     const lines = this.render();
     if (this.drawn > 0) this.out.write(`\x1b[${this.drawn}A`);
     for (const line of lines) this.out.write(`\x1b[2K${line}\n`);
+    // A panel that grew shorter must not leave old rows underneath it.
+    if (lines.length < this.drawn) this.out.write("\x1b[0J");
     this.drawn = lines.length;
   }
 
@@ -228,13 +260,18 @@ export class TerminalDashboard {
 
   private eventRow(event: DashboardEvent): string {
     const tone = event.tone === "lost" ? "red" : event.tone === "dup" ? "yellow" : "dim";
-    return this.row(`${this.tone(event.time, "dim")}  ${this.tone(event.text, tone)}`);
+    return this.row(
+      `${this.tone(event.time, "dim")}  ${this.tone(idLabel(event.satelliteId), "dim")} ` +
+        `${this.tone(event.text, tone)}`,
+    );
   }
 
   private footer(): string {
     const hint = "ctrl+c ends ";
     const status = truncate(this.status, Math.max(0, this.width - 6 - hint.length));
-    return this.row(status + " ".repeat(Math.max(1, this.width - 4 - status.length - hint.length)) + this.tone(hint, "dim"));
+    return this.row(
+      status + " ".repeat(Math.max(1, this.width - 4 - status.length - hint.length)) + this.tone(hint, "dim"),
+    );
   }
 
   private top(): string {

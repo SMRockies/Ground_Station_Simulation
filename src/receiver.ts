@@ -36,6 +36,8 @@ export interface ReceiverOptions {
   frameTimeoutMs?: number;
   /** Clock for timeout deadlines, in epoch milliseconds. Default `Date.now`. */
   now?: () => number;
+  /** Label for the timeout log line, e.g. the satellite id. */
+  label?: string;
   /**
    * Called for every accepted frame with what its sequence number meant, so a UI can
    * tag gaps and duplicates. Default: one console.log line per frame.
@@ -86,12 +88,15 @@ export function formatFrame(
     notes.push("DUPLICATE/OUT-OF-ORDER");
   }
   const note = notes.length > 0 ? `  [${notes.join(", ")}]` : "";
+  // A frame that named its satellite keeps that name in the plain log, so two
+  // payloads on one link stay tellable apart without the dashboard.
+  const sender = received.satelliteId === undefined ? "" : `[${received.satelliteId}] `;
   // A link that cannot measure the radio prints nothing rather than invented numbers.
   const radio =
     sample === null ? "" : `rssi=${sample.rssiDbm.toFixed(1)}dBm snr=${sample.snrDb.toFixed(1)}dB `;
 
   return (
-    `${time} seq=${frame.sequence} ${radio}` +
+    `${time} ${sender}seq=${frame.sequence} ${radio}` +
     `batt=${frame.batteryV.toFixed(2)}V temp=${frame.temperatureC.toFixed(1)}C` +
     `${note} | ${formatState(signal, link)}`
   );
@@ -107,6 +112,7 @@ export class GroundStationReceiver {
   private readonly frameTimeoutMs: number;
   private readonly now: () => number;
   private readonly logger: ReceiverOptions["log"];
+  private readonly label: string;
   private window: SignalSample[] = [];
   private receivedCount = 0;
   private lostCount = 0;
@@ -121,6 +127,7 @@ export class GroundStationReceiver {
     this.frameTimeoutMs = Math.max(0, options.frameTimeoutMs ?? DEFAULT_FRAME_TIMEOUT_MS);
     this.now = options.now ?? Date.now;
     this.logger = options.log;
+    this.label = options.label ?? "";
   }
 
   /** Feed one decoded downlink message. Returns it with its arrival time added. */
@@ -169,8 +176,9 @@ export class GroundStationReceiver {
 
       if (!this.logger) {
         const time = new Date(this.lastArrivalAt).toISOString().slice(11, 23);
+        const sender = this.label === "" ? "" : `[${this.label}] `;
         console.log(
-          `${time} seq=${lostSequence} timed out after ${this.frameTimeoutMs}ms ` +
+          `${time} ${sender}seq=${lostSequence} timed out after ${this.frameTimeoutMs}ms ` +
             `[LOST 1 frame] | ${formatState(this.signal, this.link)}`,
         );
       }
