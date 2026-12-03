@@ -1,7 +1,7 @@
-# Store text files with LF in the repository and check them out with the
-# platform's line endings, so commits stop warning about CRLF conversion.
-* text=auto
+# Store and check out text files with LF. `text=auto` alone still warns on a
+# machine with core.autocrlf=true, because Git plans to rewrite the working copy
+# as CRLF; pinning eol=lf removes that conversion entirely.
+* text=auto eol=lf
 
-pnpm-lock.yaml text eol=lf
 *.png binary
 *.jpg binary
