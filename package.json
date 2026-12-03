@@ -1,0 +1,23 @@
+{
+  "name": "ground-station-simulation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ground station simulator for an ESP32-S satellite",
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "send": "tsx src/send.ts",
+    "test": "tsx --test src/receiver.test.ts src/frame-source.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
